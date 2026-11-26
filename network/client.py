@@ -43,6 +43,9 @@ class AsyncHttpClient:
 			self.tunnel_test_url = str(self.net_config["tunnel_test_url"])
 			self.tunnel_probe_timeout = float(self.net_config["tunnel_probe_timeout"])
 			self.tunnel_max_attempts = int(self.net_config["tunnel_max_attempts"])
+			self.tcp_ping_timeout = float(self.net_config["tcp_ping_timeout"])
+			self.tcp_ping_concurrency = int(self.net_config["tcp_ping_concurrency"])
+
 		except KeyError as e:
 			raise ValueError(f"🚨 [КОНФИГ] В секции 'network' отсутствует обязательный ключ: {e}")
 
@@ -213,6 +216,45 @@ class AsyncHttpClient:
 		finally:
 			await connector.close()
 
+	async def _rank_keys_by_tcp_ping(self, raw_links: list) -> list:
+		"""
+		Быстро проверяет TCP-доступность всех VLESS-серверов параллельно
+		и возвращает список ключей, отсортированный от минимального пинга к максимальному.
+		"""
+		semaphore = asyncio.Semaphore(self.tcp_ping_concurrency)
+
+		async def _ping_single(link: str):
+			parsed = self._parse_vless_link(link)
+			host = parsed.get("address")
+			port = parsed.get("port")
+			if not host or not port:
+				return None
+
+			async with semaphore:
+				t_start = asyncio.get_running_loop().time()
+				try:
+					reader, writer = await asyncio.wait_for(
+						asyncio.open_connection(host, port),
+						timeout=self.tcp_ping_timeout
+					)
+					latency_ms = round((asyncio.get_running_loop().time() - t_start) * 1000, 1)
+					writer.close()
+					await writer.wait_closed()
+					return (latency_ms, link)
+				except Exception:
+					return None
+
+		tasks = [_ping_single(link) for link in raw_links]
+		results = await asyncio.gather(*tasks)
+
+		# Оставляем только живые порты и сортируем по скорости отклика (мс)
+		alive = [item for item in results if item is not None]
+		alive.sort(key=lambda x: x[0])
+
+		if alive:
+			print(f"⚡ [TCP-ПИНГ] Доступно {len(alive)} из {len(raw_links)} серверов. Лучший пинг: {alive[0][0]} мс", flush=True)
+
+		return [link for _, link in alive]
 
 
 
@@ -247,8 +289,16 @@ class AsyncHttpClient:
 			print("🚨 [СЕТЬ] Список VLESS-ключей пуст или недоступен!", flush=True)
 			return False
 
-		random.shuffle(lines)
-		candidates = lines[:self.tunnel_max_attempts]
+		print(f"🔍 [СЕТЬ] Загружено {len(lines)} ключей. Замеряем TCP-пинг...", flush=True)
+		ranked_lines = await self._rank_keys_by_tcp_ping(lines)
+		if not ranked_lines:
+			self.tunnel_active = False
+			print("🚨 [СЕТЬ] Ни один VLESS-сервер не ответил на TCP-пинг!", flush=True)
+			return False
+
+		candidates = ranked_lines[:self.tunnel_max_attempts]
+		print(f"🚀 [СЕТЬ] Проверяем топ-{len(candidates)} самых быстрых кандидатов через Xray...", flush=True)
+
 		print(f"🔍 [СЕТЬ] Загружено {len(lines)} ключей. Проверяем до {len(candidates)} кандидатов...", flush=True)
 
 		for attempt, candidate_link in enumerate(candidates, start=1):
